@@ -26,7 +26,7 @@
 #define BAT_ADC_R_TOP_OHM 10000000.0f
 #define BAT_ADC_R_BOT_OHM 4700000.0f
 
-#define FW_VERSION "2.5.0"
+#define FW_VERSION "2.5.4"
 // Merk AC disimpan sebagai konstanta agar ikut tertanam di .bin
 #define AC_BRAND "GREE"
 

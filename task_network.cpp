@@ -6,6 +6,7 @@
 #include "ota.h"
 #include "ir_health.h"
 #include <WiFi.h>
+#include <stdio.h>
 #include "esp_task_wdt.h"
 #include "runtime_health.h"
 
@@ -19,6 +20,38 @@ static const unsigned long RETRY_INTERVAL_MS     = 180000UL;  // 3 minute WiFi/M
 static const unsigned long RTC_CHECK_INTERVAL_MS = 60000UL;   // 1 minute RTC health
 static const uint32_t       PRE_PUBLISH_SENSOR_REFRESH_MS = 2000UL;
 static const TickType_t    MQTT_LOOP_DELAY       = pdMS_TO_TICKS(50);
+static const int32_t       WIFI_ROAM_RSSI_THRESHOLD_DBM = -76;
+static const int32_t       WIFI_ROAM_MIN_MARGIN_DB       = 6;
+static const unsigned long WIFI_ROAM_COOLDOWN_MS         = 30000UL;
+static const unsigned long WIFI_ROAM_CONNECT_TIMEOUT_MS  = 12000UL;
+
+static bool parseWiFiBssid(const String& text, uint8_t out[6]) {
+  unsigned int bytes[6] = {};
+  if (sscanf(text.c_str(), "%x:%x:%x:%x:%x:%x",
+             &bytes[0], &bytes[1], &bytes[2],
+             &bytes[3], &bytes[4], &bytes[5]) != 6) return false;
+  for (int i = 0; i < 6; ++i) {
+    if (bytes[i] > 0xFFU) return false;
+    out[i] = (uint8_t)bytes[i];
+  }
+  return true;
+}
+
+static bool beginWiFiRoaming(const WifiRoamingCandidate& candidate) {
+  uint8_t bssid[6] = {};
+  if (!parseWiFiBssid(candidate.bssid, bssid)) return false;
+  dataResetConnection();
+  WiFi.disconnect(false);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(cfg.koneksi.wifi_ssid.c_str(), cfg.koneksi.wifi_pass.c_str(),
+             candidate.channel, bssid);
+  return true;
+}
 
 static void publishFreshSuhu(bool& lastReadUnitState) {
   sensorRefreshMainboardFrameHeader(PRE_PUBLISH_SENSOR_REFRESH_MS);
@@ -63,6 +96,10 @@ void TaskNetwork_MQTT(void* param) {
   unsigned long lastMqttRetryMs    = 0;
   unsigned long lastRtcCheckMs     = 0;
   unsigned long lastStackReport    = 0;
+  unsigned long lastRoamingScanMs  = 0;
+  unsigned long roamingConnectMs   = 0;
+  bool roamingScanPending          = false;
+  bool roamingConnectPending       = false;
 
   // dataInit() SELALU dipanggil tanpa kondisi WiFi.
   // syncTime() di dalamnya sudah punya guard sendiri.
@@ -83,7 +120,24 @@ void TaskNetwork_MQTT(void* param) {
     // 1. WiFi Connection Management
     // ════════════════════════════════════════════
     if (!wifiOK) {
-      if (WiFi.status() == WL_CONNECTED) {
+      if (roamingConnectPending) {
+        if (WiFi.status() == WL_CONNECTED) {
+          roamingConnectPending = false;
+          wifiOK = true;
+          wifiRetryCount = 0;
+          WiFi.setSleep(false);
+          Serial.println("[WiFi] Roaming connected to stronger configured AP");
+          cfgSyncTime(3000);
+          esp_task_wdt_reset();
+          dataResetConnection();
+          lastMqttRetryMs = 0;
+        } else if (now - roamingConnectMs >= WIFI_ROAM_CONNECT_TIMEOUT_MS) {
+          roamingConnectPending = false;
+          WiFi.disconnect(false);
+          lastWifiRetryMs = now - RETRY_INTERVAL_MS;
+          Serial.println("[WiFi] Roaming failed; returning to normal configured-SSID retry");
+        }
+      } else if (WiFi.status() == WL_CONNECTED) {
         wifiOK = true;
         wifiRetryCount = 0;
         WiFi.setSleep(false);
@@ -126,6 +180,14 @@ void TaskNetwork_MQTT(void* param) {
         lastDisconnectReason = REASON_WIFI_LOST;
         lastDisconnectTime = millis();
         lastWifiRetryMs = 0;
+      } else if (!roamingScanPending &&
+                 WiFi.RSSI() <= WIFI_ROAM_RSSI_THRESHOLD_DBM &&
+                 (lastRoamingScanMs == 0 || now - lastRoamingScanMs >= WIFI_ROAM_COOLDOWN_MS)) {
+        if (dataRequestWiFiRoamingScan()) {
+          roamingScanPending = true;
+          lastRoamingScanMs = now;
+          Serial.printf("[WiFi] RSSI=%d dBm; scanning configured SSID for roaming candidate\n", WiFi.RSSI());
+        }
       }
     }
 
@@ -136,6 +198,33 @@ void TaskNetwork_MQTT(void* param) {
       dataLoop();
       dataCheckPendingSave();
       esp_task_wdt_reset();
+
+      if (roamingScanPending) {
+        WifiRoamingCandidate candidate;
+        const int roamResult = dataPollWiFiRoamingCandidate(candidate);
+        if (roamResult == 0) {
+          roamingScanPending = false;
+          Serial.println("[WiFi] Roaming scan found no other configured AP");
+        } else if (roamResult > 0) {
+          roamingScanPending = false;
+          const int32_t currentRssi = WiFi.RSSI();
+          if (candidate.rssi >= currentRssi + WIFI_ROAM_MIN_MARGIN_DB) {
+            if (beginWiFiRoaming(candidate)) {
+              wifiOK = false;
+              mqttOK = false;
+              roamingConnectPending = true;
+              roamingConnectMs = millis();
+              Serial.printf("[WiFi] Roaming from %d dBm to %d dBm (%s)\n",
+                            currentRssi, candidate.rssi, candidate.bssid.c_str());
+            } else {
+              Serial.printf("[WiFi] Invalid roaming BSSID: %s\n", candidate.bssid.c_str());
+            }
+          } else {
+            Serial.printf("[WiFi] Candidate %d dBm is not at least %d dB stronger than current %d dBm\n",
+                          candidate.rssi, WIFI_ROAM_MIN_MARGIN_DB, currentRssi);
+          }
+        }
+      }
 
       if (dataIsConnected()) {
         dataOnNetworkConnected();

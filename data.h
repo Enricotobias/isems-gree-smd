@@ -42,6 +42,13 @@ extern unsigned long wifiDisconnectCount;
 // ==========================================
 void dataInit();
 void dataLoop();
+struct WifiRoamingCandidate {
+  String bssid;
+  int32_t rssi;
+  uint8_t channel;
+};
+bool dataRequestWiFiRoamingScan();
+int dataPollWiFiRoamingCandidate(WifiRoamingCandidate& candidate);
 void dataKeepAlive();  // Lightweight: hanya mqtt.loop() tanpa connection management
 bool dataIsConnected();
 bool dataIsPublishReady();

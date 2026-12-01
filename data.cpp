@@ -130,6 +130,12 @@ static uint8_t nearbyWifiCount = 0;
 static bool nearbyWifiScanInProgress = false;
 static unsigned long lastNearbyWifiScanStartMs = 0;
 static unsigned long lastNearbyWifiScanCompleteMs = 0;
+static bool wifiRoamingScanRequested = false;
+static bool wifiRoamingResultReady = false;
+static String wifiRoamingCurrentBssid;
+static String wifiRoamingCandidateBssid;
+static int32_t wifiRoamingCandidateRssi = -127;
+static uint8_t wifiRoamingCandidateChannel = 0;
 
 // ============= Command Processing =============
 static bool isProcessingCommand = false;
@@ -354,9 +360,32 @@ static void serviceNearbyWifiScan() {
 
   if (scanState >= 0) {
     updateNearbyWifiCache(scanState);
+    if (wifiRoamingScanRequested) {
+      wifiRoamingCurrentBssid = wifiRoamingCurrentBssid.length() ? wifiRoamingCurrentBssid : WiFi.BSSIDstr();
+      wifiRoamingCandidateBssid = "";
+      wifiRoamingCandidateRssi = -127;
+      wifiRoamingCandidateChannel = 0;
+      const String configuredSsid = cfg.koneksi.wifi_ssid;
+      for (int16_t i = 0; i < scanState; ++i) {
+        const String ssid = WiFi.SSID(i);
+        const String bssid = WiFi.BSSIDstr(i);
+        const int32_t rssi = WiFi.RSSI(i);
+        if (ssid != configuredSsid || bssid == wifiRoamingCurrentBssid || rssi <= wifiRoamingCandidateRssi) continue;
+        wifiRoamingCandidateBssid = bssid;
+        wifiRoamingCandidateRssi = rssi;
+        wifiRoamingCandidateChannel = (uint8_t)WiFi.channel(i);
+      }
+      wifiRoamingScanRequested = false;
+      wifiRoamingResultReady = true;
+    }
     lastNearbyWifiScanCompleteMs = millis();
     nearbyWifiScanInProgress = false;
     WiFi.scanDelete();
+    return;
+  }
+
+  if (wifiRoamingScanRequested && !nearbyWifiScanInProgress) {
+    startNearbyWifiScan();
     return;
   }
 
@@ -513,6 +542,23 @@ bool dataPublishSettingDay(uint8_t day) {
     Serial.Printf("[Data] Failed setting day %u publish (state=%d)\n", day, mqtt.state());
   }
   return published;
+}
+
+bool dataRequestWiFiRoamingScan() {
+  if (WiFi.status() != WL_CONNECTED || wifiRoamingScanRequested || wifiRoamingResultReady) return false;
+  wifiRoamingCurrentBssid = WiFi.BSSIDstr();
+  wifiRoamingScanRequested = true;
+  return true;
+}
+
+int dataPollWiFiRoamingCandidate(WifiRoamingCandidate& candidate) {
+  if (!wifiRoamingResultReady) return -1;
+  wifiRoamingResultReady = false;
+  if (wifiRoamingCandidateBssid.isEmpty()) return 0;
+  candidate.bssid = wifiRoamingCandidateBssid;
+  candidate.rssi = wifiRoamingCandidateRssi;
+  candidate.channel = wifiRoamingCandidateChannel;
+  return 1;
 }
 
 void dataPublishSettingDays(uint8_t dayMask) {
@@ -915,6 +961,8 @@ static void performMqttRc2WifiRecovery() {
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(false);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(cfg.koneksi.wifi_ssid.c_str(), cfg.koneksi.wifi_pass.c_str());
 
   lastMqttRetryMs = 0;
